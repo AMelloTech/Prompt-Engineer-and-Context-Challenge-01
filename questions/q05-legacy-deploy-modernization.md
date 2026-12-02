@@ -19,9 +19,9 @@ landed on our desk (see the general context in
 ## Prompt
 
 ```
-Before: We have a manifest that was writing 3 years ago and since then now one has touched it. We need to modernize it.
-After: The modernized version needs to have high availability, versioned images, secrets outside the manifest, resource request, limits, liveness, readiness probe, securityContext not root and the other best practices
-Bridge: Re-write this manifest and deliver a modernized version of it. apiVersion: apps/v1
+Before: The Chronos API runs from a three-year-old Kubernetes Deployment. It has a single replica, uses the mutable chronos-api:latest image tag, and embeds DB_PASSWORD and JWT_SECRET as plaintext values in the manifest. The values below are placeholders.
+
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: chronos-api
@@ -43,9 +43,13 @@ spec:
         - containerPort: 8080
         env:
         - name: DB_PASSWORD
-          value: "P@ssw0rd2023!"
+          value: "example-db-password"
         - name: JWT_SECRET
-          value: "hvt-jwt-prod-secret"
+          value: "example-jwt-secret"
+
+After: The modernized version needs to have high availability, versioned images, secrets outside the manifest, resource request, limits, liveness, readiness probe, securityContext not root and the other best practices
+
+Bridge: Rewrite the legacy manifest from the Before section as Kubernetes YAML that meets the requirements in the After section.
 ```
 
 ## Model
@@ -210,19 +214,16 @@ when migrating.
 
 ## Rationale
 
-**After** carries every requirement from the brief, and each maps to the
-output: HA (`replicas: 3`, PodDisruptionBudget, zone/host
+**Before** provides the legacy Deployment and identifies its single replica,
+mutable image tag, and plaintext credentials. **After** carries the requirements from
+the brief, and the output includes HA (`replicas: 3`, PodDisruptionBudget, zone/host
 `topologySpreadConstraints`, `maxUnavailable: 0`), a versioned image
 (`chronos-api:1.0.0`), secrets via `secretKeyRef`, requests/limits,
 liveness/readiness probes, and a non-root `securityContext`. The open-ended
 "other best practices" produced extras like `readOnlyRootFilesystem`,
-dropped capabilities, seccomp, and a startup probe. **Bridge** ("re-write...
-deliver a modernized version") yielded a multi-document YAML, and the model
-flagged credential rotation on its own. **Before** was the weak part: it only
-said the manifest was old, and the legacy YAML sat under Bridge instead of
-Before. What I'd do differently: move the manifest into Before and list its
-concrete problems (single replica on the company's gateway, `:latest`,
-plaintext credentials), and in After say that secrets come from AWS Secrets
-Manager. Without that, the model fell back to a plain Kubernetes Secret. It
-also had to invent the image tag and probe paths, which the prompt could
-have supplied or marked as placeholders.
+dropped capabilities, seccomp, and a startup probe. **Bridge** tells the model to use the legacy
+Deployment in **Before** as its starting point, apply the requirements in
+**After**, and return the result as Kubernetes YAML. The output shown here
+comes from the original model run. A future prompt could specify AWS Secrets Manager as the
+source for secrets and supply the image version and probe paths or explicitly
+allow placeholders for them.
