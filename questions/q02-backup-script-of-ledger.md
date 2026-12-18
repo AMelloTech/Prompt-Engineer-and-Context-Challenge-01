@@ -18,8 +18,10 @@ gap (see the general context in
 ## Prompt
 
 ```
-Role: You are a Staff SRE, with a background on databasa, aws and Linux. You always follow the best practices and security frameworks.
-Task: We have a PostgreSQL running on EC2 that has never been backup. The objetive is create a script that will do a dump with pg_dump, compact it with gzip, upload this file into the S3 bucket using aws s3 cp, keep it for 30 days of retention in S3, remove the one's older than 30 days and register in the /var/log/ledger-backup.log with the timestamp and have a good exit code in case of failures that help the team understands where to start looking and nothing generic. Enviroment information:Host: ledger-db.internal.hvt.io
+Role: You are a Staff SRE with experience in PostgreSQL, AWS and Linux. Follow security best practices.
+Task: Write a daily backup script for Ledger's PostgreSQL database on EC2. Use pg_dump and gzip, then upload with aws s3 cp to the S3 bucket hvt-ledger-backups (s3://hvt-ledger-backups/). Use this bucket explicitly in the script for upload, listing, and retention; do not require S3_BUCKET in the cron environment. Keep backups in S3 for 30 days and delete only expired Ledger backup objects after a successful upload. Write timestamped logs to /var/log/ledger-backup.log and return distinct, actionable exit codes for each failure stage.
+Environment information:
+Host: ledger-db.internal.hvt.io
 Port: 5432
 Database: ledger_prod
 Backup user: backup_user
@@ -33,7 +35,7 @@ Format: bash script that will be run as a cron job
 
 ## Model
 
-**Model used:** GPT 6.0 Luna (OpenAI), medium effort
+**Original model:** GPT 6.0 Luna (OpenAI), medium effort. The review revision below was prepared with ChatGPT by updating the original generated script; it is not a fresh run of the original model.
 
 **Why this model:** second provider for the challenge (diversification
 required by the assignment); good track record generating infrastructure
@@ -41,36 +43,9 @@ scripts with explicit error handling.
 
 ## Output
 
-Model's response (execution summary + generated script):
+Revised output: `ledger-backup.sh` writes and verifies a gzip-compressed dump before uploading it to `s3://hvt-ledger-backups/ledger/postgresql/` by default. Upload, listing, and retention use the fixed bucket `hvt-ledger-backups`; cron does not need to set `S3_BUCKET`. Retention runs only after a successful upload and is scoped to the Ledger backup prefix and filename pattern. `PGPASSWORD` still comes from the job's environment. No live backup, upload, or deletion was performed for this exercise.
 
-```
-I'll leave a cron-ready script, with the bucket configured via a required
-variable, detailed per-step logging, and distinct exit codes. For retention,
-I'll scope the deletion to the configured S3 prefix; in production, an S3
-Lifecycle rule would be even more robust, but I'll also include the
-requested cleanup in the script itself.
-
-I created the executable script ledger-backup.sh. It produces a compressed
-SQL dump, verifies the file, uploads it to S3, and removes backups older
-than 30 days, scoped only to the configured prefix and the expected naming
-pattern.
-
-Set S3_BUCKET and PGPASSWORD in the cron environment; the script does not
-fetch the secret from Secrets Manager itself. Run it as root so it can write
-to /var/log/ledger-backup.log and use /var/backups/ledger. The user also
-needs pg_dump, gzip, aws, jq, and flock installed.
-
-Exit codes: 10 configuration; 11 dependencies; 12 log, lock, or disk space;
-20 dump; 21 compression/integrity; 30 upload; 31 retention listing;
-32 S3 deletion.
-
-The instance role needs permission to put, list, and delete objects in the
-bucket/prefix. I'd also recommend enabling default encryption and an S3
-Lifecycle rule on the bucket as an additional safeguard. The script was
-created but not executed in this environment.
-```
-
-Generated script (`ledger-backup.sh`):
+`ledger-backup.sh`:
 
 ```bash
 #!/usr/bin/env bash
@@ -85,6 +60,7 @@ readonly DB_PORT="5432"
 readonly DB_NAME="ledger_prod"
 readonly DB_USER="backup_user"
 readonly AWS_REGION="us-east-1"
+readonly S3_BUCKET="hvt-ledger-backups"
 readonly S3_PREFIX_DEFAULT="ledger/postgresql/"
 readonly LOCK_FILE="/run/lock/ledger-backup.lock"
 
@@ -110,7 +86,6 @@ fi
 
 log INFO "Backup job started."
 
-[[ -n "${S3_BUCKET:-}" ]] || die 10 "S3_BUCKET is not set; configure the destination bucket in the cron environment"
 S3_PREFIX="${S3_PREFIX:-$S3_PREFIX_DEFAULT}"
 [[ "$S3_PREFIX" != /* ]] || die 10 "S3_PREFIX must be a relative S3 key prefix"
 [[ "$S3_PREFIX" == */ ]] || S3_PREFIX="${S3_PREFIX}/"
@@ -199,8 +174,9 @@ pipefail`, `flock` against concurrent runs, `umask 077`, and a gzip
 integrity check — decisions of a production script, not a teaching example.
 **Task** details every requested step (pg_dump → gzip → `aws s3 cp` →
 30-day retention → timestamped logging → specific, non-generic exit codes),
-and all of them appear implemented 1:1 in the script, including the
-distinct exit codes per failure category (10–32), exactly as requested.
+and supplies the exact bucket name. The script uses that fixed destination
+for upload, listing and deletion, and keeps distinct exit codes per failure
+category (10–32).
 **Format** ("bash script that will be run as a cron job") resulted in a
 self-contained, non-interactive script ready for scheduling, instead of a
 prose explanation.
