@@ -4,7 +4,7 @@ title: "Backup-Script-Of-Ledger"
 framework: "R-T-F (Role-Task-Format)"
 provider: "OpenAI"
 model: "GPT 6.0 Luna"
-effort: "medium"
+effort: "high"
 status: "final"
 ---
 
@@ -19,7 +19,7 @@ gap (see the general context in
 
 ```
 Role: You are a Staff SRE with experience in PostgreSQL, AWS and Linux. Follow security best practices.
-Task: Write a daily backup script for Ledger's PostgreSQL database on EC2. Use pg_dump and gzip, then upload with aws s3 cp to the S3 bucket hvt-ledger-backups (s3://hvt-ledger-backups/). Use this bucket explicitly in the script for upload, listing, and retention; do not require S3_BUCKET in the cron environment. Keep backups in S3 for 30 days and delete only expired Ledger backup objects after a successful upload. Write timestamped logs to /var/log/ledger-backup.log and return distinct, actionable exit codes for each failure stage.
+Task: Write a daily backup script for Ledger's PostgreSQL database on EC2. Use pg_dump and gzip, then upload with aws s3 cp to the S3 bucket hvt-ledger-backups (s3://hvt-ledger-backups/). Use this bucket explicitly in the script for upload, listing, and retention; do not require S3_BUCKET in the cron environment. Keep backups in S3 for 30 days and delete only expired Ledger backup objects after a successful upload. Write timestamped logs to /var/log/ledger-backup.log and return distinct, actionable exit codes for each failure stage. Remove the local backup only after a successful S3 upload; preserve it if the upload fails.
 Environment information:
 Host: ledger-db.internal.hvt.io
 Port: 5432
@@ -35,149 +35,149 @@ Format: bash script that will be run as a cron job
 
 ## Model
 
-**Original model:** GPT 6.0 Luna (OpenAI), medium effort. The review revision below was prepared with ChatGPT by updating the original generated script; it is not a fresh run of the original model.
+**Model used:** GPT 6.0 Luna (OpenAI), high effort (reported as `gpt-6-luna high` in the execution), December 28, 2026.
 
-**Why this model:** second provider for the challenge (diversification
-required by the assignment); good track record generating infrastructure
-scripts with explicit error handling.
+**Why this model:** second provider for the challenge (diversification required by the assignment); chosen for its infrastructure scripting and reasoning capabilities. The earlier medium-effort response and manually revised version remain in the Git history.
 
 ## Output
 
-Revised output: `ledger-backup.sh` writes and verifies a gzip-compressed dump before uploading it to `s3://hvt-ledger-backups/ledger/postgresql/` by default. Upload, listing, and retention use the fixed bucket `hvt-ledger-backups`; cron does not need to set `S3_BUCKET`. Retention runs only after a successful upload and is scoped to the Ledger backup prefix and filename pattern. `PGPASSWORD` still comes from the job's environment. No live backup, upload, or deletion was performed for this exercise.
-
-`ledger-backup.sh`:
+Fresh response to the prompt above, as returned by the model. The code and explanatory text are preserved without content edits.
 
 ```bash
 #!/usr/bin/env bash
-# PostgreSQL logical backup to S3. Intended to run from root's cron.
+# Daily Ledger PostgreSQL backup for cron.
 set -uo pipefail
 umask 077
 
 readonly LOG_FILE="/var/log/ledger-backup.log"
 readonly WORK_DIR="/var/backups/ledger"
+readonly BUCKET="hvt-ledger-backups"
+readonly S3_PREFIX="ledger_prod_"
 readonly DB_HOST="ledger-db.internal.hvt.io"
 readonly DB_PORT="5432"
 readonly DB_NAME="ledger_prod"
 readonly DB_USER="backup_user"
 readonly AWS_REGION="us-east-1"
-readonly S3_BUCKET="hvt-ledger-backups"
-readonly S3_PREFIX_DEFAULT="ledger/postgresql/"
-readonly LOCK_FILE="/run/lock/ledger-backup.lock"
 
-# Exit codes: 10 configuration; 11 dependencies; 12 log/lock/workspace;
-# 20 dump failure; 21 gzip/integrity failure; 30 upload failure;
-# 31 S3 listing/retention failure; 32 S3 deletion failure.
 log() {
-    local level="$1"; shift
-    printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$level" "$*" >> "$LOG_FILE"
+  printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$LOG_FILE"
 }
 
-die() {
-    local code="$1"; shift
-    log ERROR "$* (exit_code=$code)"
-    exit "$code"
-}
-
-if ! { : >> "$LOG_FILE"; } 2>/dev/null; then
-    printf '%s [ERROR] Cannot write log file %s; check cron user and permissions. (exit_code=12)\n' \
-        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$LOG_FILE" >&2
-    exit 12
+# 1: logging or configuration failure
+if ! touch "$LOG_FILE" 2>/dev/null; then
+  exit 1
+fi
+if [[ -z "${PGPASSWORD:-}" ]]; then
+  log "ERROR: PGPASSWORD is not set; check the Secrets Manager environment setup."
+  exit 1
+fi
+if ! command -v pg_dump >/dev/null || ! command -v gzip >/dev/null ||
+   ! command -v aws >/dev/null || ! command -v python3 >/dev/null; then
+  log "ERROR: required command missing (pg_dump, gzip, aws, or python3)."
+  exit 1
 fi
 
-log INFO "Backup job started."
+# 2: local directory or temporary-file setup failure
+if ! mkdir -p "$WORK_DIR"; then
+  log "ERROR: cannot create working directory $WORK_DIR."
+  exit 2
+fi
+timestamp="$(date -u '+%Y%m%dT%H%M%SZ')"
+local_file="$WORK_DIR/${S3_PREFIX}${timestamp}.sql.gz"
+tmp_file="${local_file}.tmp"
+trap 'rm -f "$tmp_file"' EXIT
 
-S3_PREFIX="${S3_PREFIX:-$S3_PREFIX_DEFAULT}"
-[[ "$S3_PREFIX" != /* ]] || die 10 "S3_PREFIX must be a relative S3 key prefix"
-[[ "$S3_PREFIX" == */ ]] || S3_PREFIX="${S3_PREFIX}/"
-[[ -n "${PGPASSWORD:-}" ]] || die 10 "PGPASSWORD is not set; provide it securely to the cron environment"
+log "Starting backup of database $DB_NAME."
 export PGPASSWORD
 
-for command in pg_dump gzip aws jq flock df; do
-    command -v "$command" >/dev/null 2>&1 || die 11 "Required command not found: $command"
-done
-
-mkdir -p "$WORK_DIR" 2>/dev/null || die 12 "Cannot create/access work directory $WORK_DIR"
-[[ -w "$WORK_DIR" ]] || die 12 "Work directory is not writable: $WORK_DIR"
-exec 9>"$LOCK_FILE" || die 12 "Cannot open lock file $LOCK_FILE"
-flock -n 9 || die 12 "Another backup job is already running (lock $LOCK_FILE)"
-
-# Leave headroom for the expected ~12 GiB compressed artifact and filesystem overhead.
-available_kb="$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')"
-[[ "$available_kb" =~ ^[0-9]+$ ]] || die 12 "Could not determine free space for $WORK_DIR"
-(( available_kb >= 15728640 )) || die 12 "Insufficient free space: ${available_kb} KiB available; at least 15728640 KiB required"
-
-timestamp="$(date -u '+%Y%m%dT%H%M%SZ')"
-filename="${DB_NAME}_${timestamp}.sql.gz"
-local_file="${WORK_DIR}/${filename}"
-tmp_file="${WORK_DIR}/.${filename}.partial"
-s3_key="${S3_PREFIX}${filename}"
-cleanup() { rm -f -- "$tmp_file"; }
-trap cleanup EXIT
-
-log INFO "Starting pg_dump for database $DB_NAME on $DB_HOST:$DB_PORT."
-pg_dump --no-password --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" \
-    --dbname="$DB_NAME" --format=plain --no-owner --no-acl 2>>"$LOG_FILE" | gzip -c > "$tmp_file"
+# 3: pg_dump failure; 4: gzip failure
+set +e
+pg_dump --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" \
+  --dbname="$DB_NAME" --no-password --format=plain |
+  gzip -c >"$tmp_file"
 pipeline_status=("${PIPESTATUS[@]}")
+set -e
 if (( pipeline_status[0] != 0 )); then
-    die 20 "pg_dump failed with status ${pipeline_status[0]}; inspect preceding PostgreSQL diagnostics in $LOG_FILE"
+  log "ERROR: pg_dump failed (status ${pipeline_status[0]})."
+  exit 3
 fi
 if (( pipeline_status[1] != 0 )); then
-    die 21 "gzip failed with status ${pipeline_status[1]} while compressing the dump"
+  log "ERROR: gzip failed (status ${pipeline_status[1]})."
+  exit 4
 fi
-[[ -s "$tmp_file" ]] || die 21 "Compressed dump is empty"
-gzip -t "$tmp_file" 2>>"$LOG_FILE" || die 21 "gzip integrity check failed for the completed dump"
-mv -- "$tmp_file" "$local_file" || die 12 "Cannot finalize dump file in $WORK_DIR"
-log INFO "Dump completed and gzip integrity verified: $local_file ($(du -h "$local_file" | awk '{print $1}'))."
-
-log INFO "Uploading s3://$S3_BUCKET/$s3_key."
-if ! aws s3 cp "$local_file" "s3://$S3_BUCKET/$s3_key" --region "$AWS_REGION" --only-show-errors >>"$LOG_FILE" 2>&1; then
-    die 30 "S3 upload failed for s3://$S3_BUCKET/$s3_key; verify instance role permissions, network, and bucket policy"
-fi
-log INFO "Upload completed: s3://$S3_BUCKET/$s3_key."
-
-cutoff="$(date -u -d '30 days ago' '+%Y-%m-%dT%H:%M:%SZ')" || die 31 "Could not calculate the 30-day retention cutoff"
-log INFO "Finding objects older than $cutoff under s3://$S3_BUCKET/$S3_PREFIX."
-listing_file="${WORK_DIR}/.${DB_NAME}_${timestamp}.s3-list.json"
-trap 'cleanup; rm -f -- "$listing_file"' EXIT
-if ! aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$S3_PREFIX" \
-    --region "$AWS_REGION" --output json > "$listing_file" 2>>"$LOG_FILE"; then
-    die 31 "S3 object listing failed; verify s3:ListBucket permission and bucket access"
-fi
-if ! jq -e 'type == "object" and ((.Contents // []) | type == "array")' \
-    "$listing_file" >/dev/null 2>&1; then
-    die 31 "S3 returned an invalid object listing; retention cleanup was not attempted"
+if ! mv "$tmp_file" "$local_file"; then
+  log "ERROR: could not finalize local backup file."
+  exit 4
 fi
 
-expired_count=0
+# 5: upload failure. Keep the local backup for recovery/retry.
+s3_uri="s3://${BUCKET}/${S3_PREFIX}${timestamp}.sql.gz"
+if ! aws s3 cp "$local_file" "$s3_uri" --region "$AWS_REGION" --only-show-errors; then
+  log "ERROR: S3 upload failed; local backup retained at $local_file."
+  exit 5
+fi
+log "Uploaded backup to $s3_uri."
+
+# 6: retention listing failure. Retention runs only after upload succeeds.
+cutoff_epoch="$(date -u -d '30 days ago' '+%s')" || {
+  log "ERROR: could not calculate retention cutoff."
+  exit 6
+}
+objects_json="$(aws s3api list-objects-v2 --bucket "$BUCKET" \
+  --prefix "$S3_PREFIX" --region "$AWS_REGION" --output json)" || {
+  log "ERROR: failed to list backup objects in s3://${BUCKET}/${S3_PREFIX}."
+  exit 6
+}
+
+# Select only timestamped Ledger backup names older than 30 days.
+expired_keys="$(python3 -c '
+import datetime, json, re, sys
+cutoff = int(sys.argv[1])
+data = json.load(sys.stdin)
+pattern = re.compile(r"^ledger_prod_\d{8}T\d{6}Z\.sql\.gz$")
+for item in data.get("Contents", []):
+    key = item.get("Key", "")
+    if pattern.fullmatch(key):
+        modified = datetime.datetime.fromisoformat(
+            item["LastModified"].replace("Z", "+00:00")
+        ).timestamp()
+        if modified < cutoff:
+            print(key)
+' "$cutoff_epoch" <<<"$objects_json")" || {
+  log "ERROR: could not parse the S3 backup listing."
+  exit 6
+}
+
+# 7: deletion failure. Delete keys individually and stop on the first error.
 while IFS= read -r key; do
-    [[ -n "$key" ]] || continue
-    log INFO "Deleting expired S3 object: s3://$S3_BUCKET/$key."
-    if ! aws s3api delete-object --bucket "$S3_BUCKET" --key "$key" \
-        --region "$AWS_REGION" >>"$LOG_FILE" 2>&1; then
-        die 32 "Could not delete expired object s3://$S3_BUCKET/$key; verify s3:DeleteObject permission"
-    fi
-    ((expired_count += 1))
-done < <(jq -r --arg cutoff "$cutoff" --arg prefix "$S3_PREFIX" \
-    '.Contents[]? | select(.LastModified < $cutoff) | .Key | select(startswith($prefix) and test("ledger_prod_[0-9]{8}T[0-9]{6}Z[.]sql[.]gz$"))' \
-    "$listing_file")
+  [[ -n "$key" ]] || continue
+  if ! aws s3api delete-object --bucket "$BUCKET" --key "$key" \
+      --region "$AWS_REGION" >/dev/null; then
+    log "ERROR: failed to delete expired backup s3://${BUCKET}/${key}."
+    exit 7
+  fi
+  log "Deleted expired backup s3://${BUCKET}/${key}."
+done <<<"$expired_keys"
 
-rm -f -- "$local_file" || die 12 "S3 upload succeeded, but local dump cleanup failed for $local_file"
-log INFO "Backup job completed successfully. Expired objects deleted: $expired_count. Local dump removed."
+# 8: local cleanup failure
+if ! rm -f "$local_file"; then
+  log "ERROR: upload succeeded, but could not remove local file $local_file."
+  exit 8
+fi
+log "Backup completed successfully."
 exit 0
 ```
 
+Exit codes: 0 success, 1 logging/configuration, 2 working directory setup, 3 pg_dump, 4 gzip or local file finalization, 5 upload, 6 retention listing/parsing, 7 expired-object deletion, 8 local cleanup.
+
+This uses S3 object LastModified to determine expiry and only considers keys matching the Ledger backup filename pattern. Ensure the instance role can upload, list, and delete objects in this bucket, and arrange for cron to receive PGPASSWORD from your Secrets Manager setup.
+
 ## Rationale
 
-**Role** ("Staff SRE... background on database, aws and Linux... follow the
-best practices and security frameworks") drives the model to use `set -uo
-pipefail`, `flock` against concurrent runs, `umask 077`, and a gzip
-integrity check — decisions of a production script, not a teaching example.
-**Task** details every requested step (pg_dump → gzip → `aws s3 cp` →
-30-day retention → timestamped logging → specific, non-generic exit codes),
-and supplies the exact bucket name. The script uses that fixed destination
-for upload, listing and deletion, and keeps distinct exit codes per failure
-category (10–32).
-**Format** ("bash script that will be run as a cron job") resulted in a
-self-contained, non-interactive script ready for scheduling, instead of a
-prose explanation.
+**Role:** The Staff SRE framing encourages secure, non-interactive operation, including `umask 077`, environment-provided credentials and explicit error handling.
 
+**Task:** The fixed bucket `hvt-ledger-backups` is used for the upload, listing and retention without requiring a bucket variable in cron. The script uses the S3 object's modification timestamp and the Ledger filename pattern for 30-day retention, only after a successful upload. The revised prompt adds a local-file cleanup rule because the approximately 12 GB daily dumps could exhaust the 80 GB working space within a week. The model now removes the local file at the end of a successful run and preserves it on upload failure. It separates dump, compression, upload, listing, deletion and cleanup failures.
+
+**Format:** The response provides a Bash script followed by exit-code documentation and cron prerequisites.
+
+**Review and validation:** The new output comes from the December 28 rerun, not a manual edit of the previous answer. Bash syntax checked with `bash -n` successfully; no live database dump, S3 upload, deletion, or cron job was executed. The response still needs production validation: free-space and concurrent-job checks, gzip integrity and restore testing, and handling of retained local files after repeated upload or retention errors. These observations are review notes, not modifications to the model's output.
