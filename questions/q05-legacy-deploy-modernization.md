@@ -49,76 +49,64 @@ spec:
 
 After: The modernized version needs to have high availability, versioned images, secrets outside the manifest, resource request, limits, liveness, readiness probe, securityContext not root and the other best practices
 
-Bridge: Rewrite the legacy manifest from the Before section as Kubernetes YAML that meets the requirements in the After section.
+Bridge: Transform the Before manifest using these rules:
+
+1. Replace the single replica with three replicas. Use a rolling update with maxUnavailable: 0, spread replicas across nodes, and add a PodDisruptionBudget.
+2. Replace chronos-api:latest with a fixed version tag. If the actual released version is unknown, use a clearly marked example that must be confirmed before deployment.
+3. Replace plaintext DB_PASSWORD and JWT_SECRET values with valueFrom.secretKeyRef references to a separately provisioned Kubernetes Secret. Never embed secret values or fabricate credentials.
+4. Add CPU and memory requests and limits. Label suggested values as starting points, not measured requirements.
+5. Add liveness and readiness probes and, if useful, a startup probe. Preserve port 8080. Mark unknown health endpoints as assumptions requiring validation.
+6. Enforce non-root execution, disable privilege escalation, drop unnecessary Linux capabilities, and use RuntimeDefault seccomp. Mark image compatibility requirements.
+7. Preserve the name chronos-api, production namespace, selector and matching pod labels. Return valid multi-document Kubernetes YAML with concise deployment prerequisites. Do not claim that it is production-ready without validation.
 ```
 
 ## Model
 
-**Model used:** GPT 6 Luna (OpenAI), extra high effort
+**Model used:** GPT 6 Luna (OpenAI), extra high effort, December 28, 2026.
 
-**Why this model:** the task touches many Kubernetes fields at once (HA,
-probes, security context, secrets), and the highest reasoning effort lowers
-the chance of an incomplete or inconsistent manifest.
+**Why this model:** the task touches many Kubernetes fields at once (HA, probes, security context, secrets); higher reasoning effort was selected to help ensure consistent changes.
 
 ## Output
 
-Below is a multi-document manifest with three replicas, a Service, disruption
-protection, probes, resource settings, and a non-root security context. The
-image tag and health-check paths are examples; update them to match your
-published image and application endpoints.
+Fresh response to the prompt above, as returned by the model. The YAML and deployment prerequisites are preserved without content edits.
 
-```yaml
+```
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: chronos-api
   namespace: production
-  labels:
-    app: chronos-api
 spec:
   replicas: 3
-  revisionHistoryLimit: 5
-  minReadySeconds: 5
-  progressDeadlineSeconds: 600
-  selector:
-    matchLabels:
-      app: chronos-api
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
       maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: chronos-api
   template:
     metadata:
       labels:
         app: chronos-api
     spec:
-      automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 30
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+      # Requires at least three eligible nodes to place one replica on each.
       topologySpreadConstraints:
         - maxSkew: 1
-          topologyKey: topology.kubernetes.io/zone
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels:
-              app: chronos-api
-        - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
+          whenUnsatisfiable: DoNotSchedule
           labelSelector:
             matchLabels:
               app: chronos-api
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: api
-          # Replace with a real published version; pin by digest where possible.
-          image: chronos-api:1.0.0
+          # Example version only. Confirm the released tag before deployment.
+          image: chronos-api:1.0.0-example
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -135,64 +123,37 @@ spec:
                 secretKeyRef:
                   name: chronos-api-secrets
                   key: JWT_SECRET
-          startupProbe:
-            httpGet:
-              path: /health/live
-              port: http
-            periodSeconds: 5
-            timeoutSeconds: 2
-            failureThreshold: 30
+          # Starting points only; tune using observed workload behavior.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
           livenessProbe:
+            # Assumed endpoint; validate against the application.
             httpGet:
               path: /health/live
               port: http
+            initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 2
             failureThreshold: 3
           readinessProbe:
+            # Assumed endpoint; validate against the application.
             httpGet:
               path: /health/ready
               port: http
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 3
-          resources:
-            requests:
-              cpu: 250m
-              memory: 256Mi
-            limits:
-              cpu: "1"
-              memory: 512Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
-          volumeMounts:
-            - name: tmp
-              mountPath: /tmp
-      volumes:
-        - name: tmp
-          emptyDir:
-            sizeLimit: 64Mi
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: chronos-api
-  namespace: production
-  labels:
-    app: chronos-api
-spec:
-  type: ClusterIP
-  selector:
-    app: chronos-api
-  ports:
-    - name: http
-      port: 80
-      targetPort: http
-      protocol: TCP
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -204,26 +165,17 @@ spec:
   selector:
     matchLabels:
       app: chronos-api
+
 ```
 
-Provision the chronos-api-secrets Secret separately through your
-secret-management process; its keys must be DB_PASSWORD and JWT_SECRET. The
-resource values are starting points to tune against observed usage. Since the
-original credentials were included in the manifest you shared, rotate them
-when migrating.
+Before deployment, provision the `chronos-api-secrets` Secret in `production` with `DB_PASSWORD` and `JWT_SECRET` keys through your approved secret-management process; this manifest contains no credential values. Confirm the image tag, health endpoints, and that the image runs as non-root and supports a read-only root filesystem (or add appropriate writable mounts). The resource values are initial suggestions, not measured requirements. Ensure the cluster has at least three eligible nodes and validate rollout and disruption behavior in your environment; this manifest is not production-ready without those checks.
 
 ## Rationale
 
-**Before** provides the legacy Deployment and identifies its single replica,
-mutable image tag, and plaintext credentials. **After** carries the requirements from
-the brief, and the output includes HA (`replicas: 3`, PodDisruptionBudget, zone/host
-`topologySpreadConstraints`, `maxUnavailable: 0`), a versioned image
-(`chronos-api:1.0.0`), secrets via `secretKeyRef`, requests/limits,
-liveness/readiness probes, and a non-root `securityContext`. The open-ended
-"other best practices" produced extras like `readOnlyRootFilesystem`,
-dropped capabilities, seccomp, and a startup probe. **Bridge** tells the model to use the legacy
-Deployment in **Before** as its starting point, apply the requirements in
-**After**, and return the result as Kubernetes YAML. The output shown here
-comes from the original model run. A future prompt could specify AWS Secrets Manager as the
-source for secrets and supply the image version and probe paths or explicitly
-allow placeholders for them.
+**Before** supplies the legacy Deployment, including its single replica, mutable image tag and placeholder plaintext credentials.
+
+**After** describes the desired high availability, versioned images, external secrets, resource requests and limits, probes, and non-root execution.
+
+**Bridge** now specifies the transformation of each problem: one replica to three with a rolling update, hostname topology spread and a disruption budget; mutable image tag to a clearly marked fixed example; plaintext credentials to `secretKeyRef`; explicit starting resource values; liveness and readiness probes on port 8080; and a non-root, restricted security context. It also requires preserving the original identity and labeling any unknowns instead of inventing environment details.
+
+**Review and validation:** The model returned a Deployment and PodDisruptionBudget with the requested transformations and called out the actual image tag, health endpoints, secret provisioning, node eligibility and image compatibility as prerequisites. Both YAML documents parsed successfully. No manifest was applied to a cluster; scheduling behavior, health probes and workload compatibility remain unverified. The response deliberately does not claim production readiness.
